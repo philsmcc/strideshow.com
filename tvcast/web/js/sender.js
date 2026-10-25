@@ -34,11 +34,14 @@ export class Sender {
    * @param {object} opts
    * @param {string} opts.room       6-char pairing code
    * @param {'camera'|'screen'} opts.role
+   * @param {string} [opts.label]    name shown on this source's window on the board
    * @param {(state:string, detail?:string)=>void} opts.onState
    */
   constructor(opts) {
     this.room = opts.room;
     this.role = opts.role;
+    this.label = (opts.label || '').slice(0, 32);
+    this.peerId = null;
     this.onState = opts.onState || (() => {});
     this.ws = null;
     this.pc = null;
@@ -57,6 +60,10 @@ export class Sender {
     this.maxFramerate = maxFramerate || 30;
     this.audioKbps = opts.audioKbps || 128;
     this.stereo = opts.stereo !== false;
+    // What to sacrifice when the encoder cannot keep up. 'maintain-resolution'
+    // drops frames (right for static slides); 'maintain-framerate' shrinks the
+    // picture (right for video); 'balanced' does a bit of both.
+    this.degradation = opts.degradation || 'maintain-resolution';
     this.caps = null;
 
     // Pull ICE config before opening the socket so the PC is ready immediately.
@@ -75,7 +82,7 @@ export class Sender {
 
     this.ws.onopen = () => {
       this.onState('signaling');
-      this._send({ type: 'join', room: this.room, role: this.role });
+      this._send({ type: 'join', room: this.room, role: this.role, label: this.label });
     };
 
     this.ws.onmessage = async (ev) => {
@@ -95,6 +102,7 @@ export class Sender {
   async _onMessage(msg) {
     switch (msg.type) {
       case 'joined':
+        this.peerId = msg.peerId || null;
         if (Array.isArray(msg.iceServers) && msg.iceServers.length) {
           this.iceServers = msg.iceServers;
         }
@@ -207,12 +215,11 @@ export class Sender {
     if (!params.encodings || !params.encodings.length) params.encodings = [{}];
     params.encodings[0].maxBitrate = this.bitrateKbps * 1000;
     params.encodings[0].maxFramerate = this.maxFramerate;
-    // Never let the encoder shrink the picture to protect framerate - blurry
-    // text is worse than occasional judder for our use cases.
     params.encodings[0].scaleResolutionDownBy = 1;
-    if ('degradationPreference' in params) {
-      params.degradationPreference = 'maintain-resolution';
-    }
+    // Chrome only honours degradationPreference set through setParameters
+    // (the field is not on getParameters' result in older builds), so assign
+    // unconditionally rather than checking `in params`.
+    params.degradationPreference = this.degradation;
     sender.setParameters(params).catch(() => { /* older browsers: best effort */ });
   }
 
@@ -246,6 +253,12 @@ export class Sender {
       let stats;
       try { stats = await this.pc.getStats(); } catch (_) { return; }
 
+      let rtt = 0;
+      stats.forEach((r) => {
+        if (r.type === 'candidate-pair' && r.state === 'succeeded' && r.currentRoundTripTime != null) {
+          rtt = Math.round(r.currentRoundTripTime * 1000);
+        }
+      });
       stats.forEach((r) => {
         if (r.type === 'outbound-rtp' && r.kind === 'video' && !r.isRemote) {
           const now = r.timestamp;
@@ -256,11 +269,31 @@ export class Sender {
           }
           lastBytes = bytes;
           lastTs = now;
+          // Capture rate vs encode rate vs send rate tells you WHERE frames
+          // are being lost. And qualityLimitationReason is the encoder's own
+          // verdict on why it is not delivering the requested quality:
+          //   'none'      - all good
+          //   'cpu'       - this computer cannot encode fast enough
+          //   'bandwidth' - congestion control is holding the bitrate down
+          //   'other'     - usually the capture source itself is slow
           this.onStats && this.onStats({
             kbps,
             width: r.frameWidth || 0,
             height: r.frameHeight || 0,
             fps: Math.round(r.framesPerSecond || 0),
+            limit: r.qualityLimitationReason || 'unknown',
+            // Cumulative seconds spent in each limitation state.
+            limitDur: r.qualityLimitationDurations || null,
+            encoder: r.encoderImplementation || '',
+            // Hardware encoders show as e.g. 'ExternalEncoder' / 'VideoToolbox'
+            // / 'MediaFoundation'; software as 'OpenH264', 'libvpx', 'libaom'.
+            hwEncoder: /External|VideoToolbox|MediaFoundation|NvEnc|VAAPI|QSV|MediaCodec/i.test(r.encoderImplementation || ''),
+            framesEncoded: r.framesEncoded || 0,
+            framesSent: r.framesSent || 0,
+            keyFrames: r.keyFramesEncoded || 0,
+            nacks: r.nackCount || 0,
+            plis: r.pliCount || 0,
+            rtt,
           });
         }
       });
@@ -286,9 +319,10 @@ export class Sender {
 export function errorText(code) {
   switch (code) {
     case 'no_room':   return 'That code is not on screen any more. Check the display and try again.';
-    case 'busy':      return 'Someone else is already sharing to this display.';
+    // With the whiteboard a room holds many sources; 'busy' now means the cap.
+    case 'busy':      return 'The display already has the maximum number of sources. Close one on the board and try again.';
     case 'host_gone': return 'The display disconnected.';
-    case 'host_ended':return 'The display ended the session.';
+    case 'host_ended':return 'Your window was closed on the display.';
     case 'rate_limited': return 'Too many attempts. Wait a few minutes and retry.';
     default:          return 'Something went wrong. Please try again.';
   }
