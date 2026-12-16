@@ -127,8 +127,15 @@ change the baked-in default, edit `DEFAULT_SIGNALING_URL` in
 > Config: `/etc/coturn/turnserver.conf`. Log: `/var/log/coturn/turnserver.log`.
 > Credentials: `tvcast/turn.env` (gitignored; read by `ecosystem.config.js`).
 >
-> Security group must allow inbound **UDP 3478** (TURN) and **UDP 49152-65535**
-> (relay range). Verify end to end with
+> Security group must allow inbound **UDP 3478** and **TCP 3478** (TURN; TCP is
+> the fallback for networks that filter outbound UDP) and **UDP 49152-65535**
+> (relay range). Two URLs are advertised: `?transport=udp` and `?transport=tcp`.
+> `verbose` is on in turnserver.conf so each allocation logs the client IP and
+> a `usage:` line with bytes relayed - the quickest way to confirm a session
+> actually went through the relay.
+>
+> Note `pm2 restart` does **not** re-read `turn.env`; use
+> `pm2 delete panelcast && pm2 start ecosystem.config.js && pm2 save`. Verify end to end with
 > `https://www.strideshow.com/panelcast/selftest?relay=1`, which forbids
 > direct paths so a PASS proves the relay works.
 >
