@@ -64,6 +64,9 @@ export class Sender {
     // drops frames (right for static slides); 'maintain-framerate' shrinks the
     // picture (right for video); 'balanced' does a bit of both.
     this.degradation = opts.degradation || 'maintain-resolution';
+    // Diagnostics: force every packet through TURN. Proves the relay works
+    // independently of whether a direct path happens to exist.
+    this.forceRelay = !!opts.forceRelay || new URLSearchParams(location.search).get('relay') === '1';
     this.caps = null;
 
     // Pull ICE config before opening the socket so the PC is ready immediately.
@@ -152,6 +155,7 @@ export class Sender {
       iceServers: this.iceServers,
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
+      iceTransportPolicy: this.forceRelay ? 'relay' : 'all',
     });
 
     // Remember what ICE had to work with, so a failure can say WHY instead

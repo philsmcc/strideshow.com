@@ -22,6 +22,8 @@
     camera to it through the real signaling server - all inside this one browser.
     If this connects, the board and sender code are correct and a failure from a
     phone is a network problem between the two devices. If this fails, it is a bug.
+    <br><b>Relay mode</b> (<a href="?relay=1">?relay=1</a>) forbids direct paths so every
+    packet must go through the TURN server: a pass there proves TURN works.
   </p>
   <div class="card">
     <div class="row" style="align-items:center;gap:14px">
@@ -83,8 +85,10 @@ async function run() {
   log('synthetic camera stream ready (' + stream.getVideoTracks()[0].getSettings().width + 'x' + stream.getVideoTracks()[0].getSettings().height + ')');
 
   let finished = false;
+  const relay = new URLSearchParams(location.search).get('relay') === '1';
+  if (relay) log('RELAY MODE: direct paths disabled, TURN is the only option', 'dim');
   const sender = new Sender({
-    room: code, role: 'camera', label: 'self-test',
+    room: code, role: 'camera', label: relay ? 'self-test (relay)' : 'self-test', forceRelay: relay,
     onState: (st, detail) => {
       log(`sender state: ${st}${detail ? ' - ' + detail : ''}`, st === 'live' ? 'ok' : st === 'error' ? 'bad' : 'dim');
       if (st === 'live' && !finished) { finished = true; verifyFrames(); }
@@ -119,7 +123,7 @@ async function run() {
     tick();
   }
   function pass() {
-    $('verdict').textContent = 'PASS \u2014 connected in ' + since(); $('verdict').className = 'ok';
+    $('verdict').textContent = (relay ? 'PASS via TURN relay' : 'PASS') + ' \u2014 connected in ' + since(); $('verdict').className = 'ok';
     $('sub').textContent = 'Board and sender code work end to end in this browser. A failure from a phone is therefore between the two devices on the network.';
     log('PASS', 'ok');
     setTimeout(() => sender.close(), 60000);

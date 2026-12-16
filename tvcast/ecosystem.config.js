@@ -6,6 +6,24 @@
  *
  *   cd tvcast && pm2 start ecosystem.config.js && pm2 save
  */
+const fs = require('fs');
+const path = require('path');
+
+/**
+ * TURN credentials are read from tvcast/turn.env (gitignored) so the secret
+ * never lands in the repo. Format: KEY=VALUE per line. Absent file = STUN only.
+ */
+function turnEnv() {
+  const out = {};
+  try {
+    for (const line of fs.readFileSync(path.join(__dirname, 'turn.env'), 'utf8').split('\n')) {
+      const m = line.match(/^\s*(PANELCAST_TURN_[A-Z]+)\s*=\s*(.*?)\s*$/);
+      if (m) out[m[1]] = m[2];
+    }
+  } catch (_) { /* no TURN configured */ }
+  return out;
+}
+
 module.exports = {
   apps: [
     {
@@ -24,10 +42,8 @@ module.exports = {
         PANELCAST_PORT: 3100,
         PANELCAST_HOST: '127.0.0.1',
         PANELCAST_PUBLIC_BASE: 'https://www.strideshow.com/panelcast',
-        // Uncomment once coturn is running (see docs/DEPLOY.md):
-        // PANELCAST_TURN_URL: 'turn:turn.strideshow.com:3478',
-        // PANELCAST_TURN_USER: 'panelcast',
-        // PANELCAST_TURN_PASS: 'change-me',
+        // coturn runs on this box as a systemd service (see docs/DEPLOY.md).
+        ...turnEnv(),
       },
       out_file: 'logs/panelcast-out.log',
       error_file: 'logs/panelcast-err.log',

@@ -120,7 +120,26 @@ change the baked-in default, edit `DEFAULT_SIGNALING_URL` in
 4. On a laptop, open `https://www.strideshow.com/panelcast`, enter the code,
    choose **Computer screen**, and share a window.
 
-## 5. TURN (only if direct connection fails)
+## 5. TURN relay
+
+> **Status: deployed.** coturn 4.6.2 built from source (AL2023 has no
+> package) and running as the `coturn` systemd service on this box.
+> Config: `/etc/coturn/turnserver.conf`. Log: `/var/log/coturn/turnserver.log`.
+> Credentials: `tvcast/turn.env` (gitignored; read by `ecosystem.config.js`).
+>
+> Security group must allow inbound **UDP 3478** (TURN) and **UDP 49152-65535**
+> (relay range). Verify end to end with
+> `https://www.strideshow.com/panelcast/selftest?relay=1`, which forbids
+> direct paths so a PASS proves the relay works.
+>
+> | Task | Command |
+> |---|---|
+> | Status | `sudo systemctl status coturn` |
+> | Restart | `sudo systemctl restart coturn` |
+> | Live sessions | `sudo grep -c 'session' /var/log/coturn/turnserver.log` |
+> | Rotate secret | edit `user=` in turnserver.conf and `PANELCAST_TURN_PASS` in turn.env, then restart both |
+
+### Original setup notes
 
 Skip unless pairing succeeds but video never starts. That means ICE could not
 find a path - typically guest Wi-Fi with client isolation, or the phone and
