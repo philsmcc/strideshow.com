@@ -233,6 +233,12 @@ const httpServer = http.createServer((req, res) => {
     return serveFile(res, path.join(WEB_ROOT, 'share.html'));
   }
 
+  // Browser edition of the whiteboard. Acts as a room host exactly like the
+  // Android panel, so any laptop can be a PanelCast display for a demo.
+  if (pathname === '/board' || pathname === '/board/') {
+    return serveFile(res, path.join(WEB_ROOT, 'board.html'));
+  }
+
   // Redirect the bare mount to a trailing slash. Without this, relative asset
   // paths on the landing page resolve one level too high (/panelcast ->
   // /css/app.css instead of /panelcast/css/app.css), so the page loads

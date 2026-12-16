@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0b0f17">
+<title>PanelCast Board</title>
+<link rel="stylesheet" href="./css/board.css">
+</head>
+<body>
+<!--
+  Browser edition of the PanelCast whiteboard. Same idea as the Android app:
+  dark graph paper, ink tools, pages, and every phone camera / screen share
+  that joins becomes a floating window you can write over.
+
+  Layers, bottom to top:
+    #paper    canvas - background grid, follows pan/zoom
+    #windows  div    - floating <video> windows (pointer-events: none; the
+                       ink canvas above does hit-testing and forwards)
+    #ink      canvas - all ink; receives every pointer event
+-->
+<canvas id="paper"></canvas>
+<div id="windows"></div>
+<canvas id="ink"></canvas>
+
+<!-- Page strip (top) -->
+<div id="pages" class="pages hidden"></div>
+
+<!-- Toolbar -->
+<div id="toolbar" class="toolbar">
+  <div class="grip" title="Drag to move">&#x2807;</div>
+  <button class="tb add" id="tbAdd" title="Add a source">+</button>
+  <span class="sep"></span>
+  <button class="tb" data-tool="pen" title="Pen (P)">&#x270E;</button>
+  <button class="tb" data-tool="highlighter" title="Highlighter (H)">&#x25AC;</button>
+  <button class="tb" data-tool="eraser" title="Eraser (E)">&#x232B;</button>
+  <button class="tb" data-tool="laser" title="Laser pointer (L)">&#x25C9;</button>
+  <button class="tb" data-tool="shape" title="Shapes (S)">&#x25A1;</button>
+  <button class="tb" data-tool="text" title="Text (T)">T</button>
+  <button class="tb" data-tool="select" title="Select (V)">&#x2B1A;</button>
+  <button class="tb" data-tool="pan" title="Pan (space)">&#x2725;</button>
+  <span class="swatch" id="tbColor" title="Colour"></span>
+  <span class="sep"></span>
+  <button class="tb" id="tbUndo" title="Undo (Ctrl+Z)">&#x21B6;</button>
+  <button class="tb" id="tbRedo" title="Redo (Ctrl+Y)">&#x21B7;</button>
+  <button class="tb" id="tbClear" title="Clear page">&#x1F5D1;</button>
+  <span class="sep"></span>
+  <button class="tb badge" id="tbPages" title="Pages">1/1</button>
+  <button class="tb" id="tbBg" title="Background">&#x25A6;</button>
+  <button class="tb" id="tbTile" title="Tile windows">&#x25EB;</button>
+  <button class="tb" id="tbFit" title="Fit to content">&#x26F6;</button>
+  <button class="tb" id="tbLock" title="Lock canvas">&#x1F512;</button>
+  <button class="tb" id="tbSave" title="Download PNG">&#x2B73;</button>
+  <button class="tb" id="tbFull" title="Fullscreen">&#x26F6;</button>
+</div>
+
+<!-- Pop-over anchored above the toolbar -->
+<div id="pop" class="pop hidden"></div>
+
+<!-- Add-source sheet -->
+<div id="sheet" class="sheet hidden">
+  <div class="card">
+    <div class="qrplate"><div id="qr"></div></div>
+    <div class="col">
+      <h2>Add a source</h2>
+      <p class="lead">Scan with a phone to send its camera, or open the address on a computer to share a screen.</p>
+      <div class="lbl">On a computer, go to</div>
+      <div class="url" id="joinUrl">&hellip;</div>
+      <div class="lbl">and enter this code</div>
+      <div class="code" id="roomCode">&middot;&middot;&middot; &middot;&middot;&middot;</div>
+      <div class="status" id="sheetStatus">Connecting to server&hellip;</div>
+      <div class="count" id="sheetCount"></div>
+      <button class="close" id="sheetClose">Close</button>
+    </div>
+  </div>
+</div>
+
+<!-- Text entry -->
+<div id="textbox" class="textbox hidden">
+  <textarea id="textInput" rows="2" placeholder="Type text, Enter to place"></textarea>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+<script type="module" src="./js/board.js"></script>
+</body>
+</html>
