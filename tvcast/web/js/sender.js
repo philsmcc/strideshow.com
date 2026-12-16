@@ -170,9 +170,13 @@ export class Sender {
         this.onState('live');
         this._startStats();
       } else if (st === 'failed') {
-        const diag = this._iceDiagnosis();
-        console.warn('[panelcast] ICE failed', { local: this._iceLocal, remote: this._iceRemote });
-        this.onState('error', 'Could not establish a direct connection. ' + diag);
+        // Async: pull the candidate-pair table before reporting, so the
+        // message says which routes were actually tried and failed.
+        this._pairReport().then((pairs) => {
+          const diag = this._iceDiagnosis(pairs);
+          console.warn('[panelcast] ICE failed', { local: this._iceLocal, remote: this._iceRemote, pairs });
+          this.onState('error', 'Could not establish a direct connection. ' + diag);
+        });
       } else if (st === 'disconnected') {
         this.onState('reconnecting');
       }
@@ -318,21 +322,59 @@ export class Sender {
    *    firewall stops them meeting.
    * Either way the fix is a TURN relay; this just says which one it was.
    */
-  _iceDiagnosis() {
+  /**
+   * Every ICE candidate pair the browser tried, with its final state. This
+   * is the ground truth for "why did it fail": it shows whether a direct
+   * LAN route (host<->host) was ever attempted and whether it got a reply.
+   */
+  async _pairReport() {
+    const out = [];
+    if (!this.pc) return out;
+    let stats;
+    try { stats = await this.pc.getStats(); } catch (_) { return out; }
+    const byId = {};
+    stats.forEach((r) => { byId[r.id] = r; });
+    stats.forEach((r) => {
+      if (r.type !== 'candidate-pair') return;
+      const l = byId[r.localCandidateId] || {}, m = byId[r.remoteCandidateId] || {};
+      out.push({
+        local: `${l.candidateType || '?'} ${l.address || l.ip || '?'}:${l.port || '?'}`,
+        remote: `${m.candidateType || '?'} ${m.address || m.ip || '?'}:${m.port || '?'}`,
+        lt: l.candidateType, rt: m.candidateType,
+        remoteMdns: /\.local$/i.test(m.address || m.ip || ''),
+        state: r.state,
+        sent: r.requestsSent || 0, recv: r.responsesReceived || 0,
+      });
+    });
+    return out;
+  }
+
+  _iceDiagnosis(pairs = []) {
     const L = this._iceLocal || [], R = this._iceRemote || [];
     const fmt = (arr) => {
       const c = {};
       for (const x of arr) { const k = x.typ + (x.mdns ? ' (hidden .local)' : ''); c[k] = (c[k] || 0) + 1; }
       return Object.entries(c).map(([k, v]) => `${v} ${k}`).join(', ') || 'none';
     };
+    // Was a direct LAN route ever tried? "Tried" = we sent checks on a
+    // host<->host pair with a real (non-mDNS) remote address.
+    const lan = pairs.filter((p) => p.lt === 'host' && p.rt === 'host' && !p.remoteMdns);
+    const lanTried = lan.some((p) => p.sent > 0);
+    const lanAnswered = lan.some((p) => p.recv > 0);
+    const viaRouter = pairs.filter((p) => p.lt === 'srflx' || p.rt === 'srflx');
+    const routerAnswered = viaRouter.some((p) => p.recv > 0);
+    const tried = pairs.filter((p) => p.sent > 0).length;
+
     let hint;
     if (!R.length) hint = 'The display sent no network addresses at all - its WebRTC may not have started.';
-    else if (R.some((x) => x.mdns) && !R.some((x) => x.typ === 'host' && !x.mdns)) {
-      hint = 'The display hid its local address behind a ".local" name and this network blocks the peer discovery (mDNS) needed to resolve it. The STUN fallback could not loop back through the router either. A TURN relay fixes this.';
-    } else if (L.some((x) => x.typ === 'host') && R.some((x) => x.typ === 'host' && !x.mdns)) {
-      hint = 'Both devices had local addresses but could not reach each other - usually Wi-Fi client isolation, a VPN on one device, or a firewall. A TURN relay fixes this.';
-    } else hint = 'This network needs a TURN relay.';
-    return `${hint} (you: ${fmt(L)} \u00b7 display: ${fmt(R)})`;
+    else if (lanTried && !lanAnswered) {
+      hint = 'This phone sent connection checks straight to the display\u2019s local address and got no reply. The Wi-Fi is blocking device-to-device traffic (client/AP isolation), or a firewall on the display is dropping it. The box works because it is reachable where this computer is not - check whether it is on Ethernet or a different SSID.';
+    } else if (!lan.length && R.some((x) => x.mdns)) {
+      hint = 'The display only offered a hidden ".local" address and this phone could not resolve it, so no direct LAN route was even attempted; the route back in through the router (hairpin) also failed. Use "Improve connectivity" on the display\u2019s + sheet.';
+    } else if (viaRouter.length && !routerAnswered) {
+      hint = 'Only routes through the router were available and it does not loop traffic back inside (no hairpin NAT). A TURN relay fixes this.';
+    } else hint = 'No usable route was found. A TURN relay fixes this.';
+    return `${hint} [${tried} routes tried \u00b7 you: ${fmt(L)} \u00b7 display: ${fmt(R)}]`;
   }
 
   _send(obj) {
