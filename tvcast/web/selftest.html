@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PanelCast self-test</title>
+<link rel="stylesheet" href="./css/app.css">
+<style>
+  .wrap { max-width: 900px; }
+  #log { font: 13px ui-monospace, Menlo, monospace; white-space: pre-wrap; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; min-height: 200px; }
+  .ok { color: var(--ok); } .bad { color: var(--err); } .dim { color: var(--muted); }
+  iframe { width: 100%; aspect-ratio: 16/9; border: 1px solid var(--line); border-radius: 12px; background: #000; margin-top: 14px; }
+  canvas#src { width: 160px; border-radius: 8px; border: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="bar"><div class="brand">Panel<span>Cast</span></div><div class="code-chip">self-test</div></header>
+  <h1>Loopback connection test</h1>
+  <p class="lead">
+    Loads the real board below, then uses the real sender code to send a synthetic
+    camera to it through the real signaling server - all inside this one browser.
+    If this connects, the board and sender code are correct and a failure from a
+    phone is a network problem between the two devices. If this fails, it is a bug.
+  </p>
+  <div class="card">
+    <div class="row" style="align-items:center;gap:14px">
+      <canvas id="src" width="640" height="360"></canvas>
+      <div style="flex:1">
+        <div id="verdict" style="font-size:20px;font-weight:650">Running&hellip;</div>
+        <div class="hint" id="sub"></div>
+      </div>
+      <button class="secondary" id="again" style="width:auto">Run again</button>
+    </div>
+  </div>
+  <div id="log"></div>
+  <iframe id="board" src="./board" allow="camera; microphone; autoplay"></iframe>
+</div>
+
+<script type="module">
+import { Sender, summariseCandidate } from './js/sender.js';
+const $ = (id) => document.getElementById(id);
+const log = (msg, cls = '') => { const d = document.createElement('div'); if (cls) d.className = cls; d.textContent = `${new Date().toISOString().slice(11, 23)}  ${msg}`; $('log').appendChild(d); console.log('[selftest] ' + msg); };
+const t0 = performance.now();
+const since = () => ((performance.now() - t0) / 1000).toFixed(1) + 's';
+
+// Synthetic camera: a canvas with a moving box, so there is real motion to encode.
+const cv = $('src'), cx = cv.getContext('2d');
+let frame = 0;
+function paint() {
+  cx.fillStyle = '#123'; cx.fillRect(0, 0, 640, 360);
+  cx.fillStyle = '#4da3ff'; cx.fillRect(40 + (frame * 4) % 520, 120, 80, 80);
+  cx.fillStyle = '#fff'; cx.font = '28px sans-serif'; cx.fillText('selftest ' + frame, 20, 320);
+  frame++; requestAnimationFrame(paint);
+}
+paint();
+
+async function run() {
+  $('log').innerHTML = ''; $('verdict').textContent = 'Running\u2026'; $('verdict').className = ''; $('sub').textContent = '';
+  const iframe = $('board');
+  // Fresh board each run so we get a new room.
+  iframe.src = './board?' + Date.now();
+  log('waiting for the board to host a room');
+  const code = await new Promise((res, rej) => {
+    const started = performance.now();
+    const tick = () => {
+      try {
+        const el = iframe.contentDocument && iframe.contentDocument.getElementById('roomCode');
+        const t = el && el.textContent.replace(/\s/g, '');
+        if (t && /^[A-Z0-9]{6}$/.test(t)) return res(t);
+      } catch (_) {}
+      if (performance.now() - started > 15000) return rej(new Error('board never showed a room code'));
+      setTimeout(tick, 200);
+    };
+    tick();
+  }).catch((e) => { fail(e.message); return null; });
+  if (!code) return;
+  log(`board is hosting room ${code}`, 'ok');
+
+  // What addresses will the board offer? Read its probe result from its console
+  // is not possible cross-document, so inspect candidates as they arrive.
+  const stream = cv.captureStream(30);
+  log('synthetic camera stream ready (' + stream.getVideoTracks()[0].getSettings().width + 'x' + stream.getVideoTracks()[0].getSettings().height + ')');
+
+  let finished = false;
+  const sender = new Sender({
+    room: code, role: 'camera', label: 'self-test',
+    onState: (st, detail) => {
+      log(`sender state: ${st}${detail ? ' - ' + detail : ''}`, st === 'live' ? 'ok' : st === 'error' ? 'bad' : 'dim');
+      if (st === 'live' && !finished) { finished = true; verifyFrames(); }
+      if (st === 'error' && !finished) { finished = true; fail(detail || 'sender error'); }
+    },
+  });
+  // Spy on the candidate exchange so a failure shows what each side offered.
+  const origSend = sender._send.bind(sender);
+  sender._send = (o) => { if (o.type === 'ice' && o.candidate) log('  local  ' + describe(o.candidate.candidate), 'dim'); origSend(o); };
+  const origMsg = sender._onMessage.bind(sender);
+  sender._onMessage = async (m) => { if (m.type === 'ice' && m.candidate) log('  remote ' + describe(m.candidate.candidate), 'dim'); if (m.type === 'answer') log('answer received from board', 'ok'); return origMsg(m); };
+
+  await sender.connect(stream, 2500, 30);
+
+  // Hard timeout: ICE failure takes ~15s to be declared; give it 25.
+  setTimeout(() => { if (!finished) { finished = true; fail('timed out after 25s with state ' + (sender.pc && sender.pc.connectionState)); } }, 25000);
+
+  function verifyFrames() {
+    // The board should now be painting our frames into a <video>.
+    const started = performance.now();
+    const tick = () => {
+      let v = null;
+      try { v = iframe.contentDocument.querySelector('.win video'); } catch (_) {}
+      if (v && v.videoWidth > 0 && v.readyState >= 2 && !v.paused) {
+        log(`board is rendering ${v.videoWidth}x${v.videoHeight} in a source window`, 'ok');
+        pass();
+        return;
+      }
+      if (performance.now() - started > 8000) { fail('connected, but the board window never showed video (videoWidth=' + (v && v.videoWidth) + ')'); return; }
+      setTimeout(tick, 250);
+    };
+    tick();
+  }
+  function pass() {
+    $('verdict').textContent = 'PASS \u2014 connected in ' + since(); $('verdict').className = 'ok';
+    $('sub').textContent = 'Board and sender code work end to end in this browser. A failure from a phone is therefore between the two devices on the network.';
+    log('PASS', 'ok');
+    setTimeout(() => sender.close(), 60000);
+  }
+}
+function fail(why) {
+  $('verdict').textContent = 'FAIL after ' + since(); $('verdict').className = 'bad';
+  $('sub').textContent = why;
+  log('FAIL: ' + why, 'bad');
+}
+function describe(c) {
+  const s = summariseCandidate(c);
+  const parts = c.split(' ');
+  return `${s.typ.padEnd(6)} ${s.mdns ? '(mDNS .local)' : parts[4]}:${parts[5]} ${parts[2]}`;
+}
+$('again').onclick = run;
+run();
+</script>
+</body>
+</html>

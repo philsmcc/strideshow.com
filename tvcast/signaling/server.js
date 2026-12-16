@@ -238,6 +238,10 @@ const httpServer = http.createServer((req, res) => {
   if (pathname === '/board' || pathname === '/board/') {
     return serveFile(res, path.join(WEB_ROOT, 'board.html'));
   }
+  // Loopback self-test: real board + real sender in one browser.
+  if (pathname === '/selftest' || pathname === '/selftest/') {
+    return serveFile(res, path.join(WEB_ROOT, 'selftest.html'));
+  }
 
   // Redirect the bare mount to a trailing slash. Without this, relative asset
   // paths on the landing page resolve one level too high (/panelcast ->
