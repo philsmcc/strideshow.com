@@ -70,6 +70,12 @@
       <div class="code" id="roomCode">&middot;&middot;&middot; &middot;&middot;&middot;</div>
       <div class="status" id="sheetStatus">Connecting to server&hellip;</div>
       <div class="count" id="sheetCount"></div>
+      <!-- Shown only when this browser is hiding its LAN address (see checkOwnCandidates). -->
+      <div class="unlock hidden" id="unlockBtn">
+        <b>Phones can't connect?</b> This browser is hiding its network address.
+        <button>Improve connectivity</button>
+        <span class="small">Grants microphone permission once so Chrome shares a real address. Nothing is recorded.</span>
+      </div>
       <button class="close" id="sheetClose">Close</button>
     </div>
   </div>

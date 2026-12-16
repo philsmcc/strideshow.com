@@ -789,7 +789,7 @@ async function onSignal(m) {
       if (!sessions.has(m.from)) { onSignal({ type: 'peer-join', peerId: m.from, role: 'camera', label: '' }); }
       await acceptOffer(m.from, m.sdp); break;
     }
-    case 'ice': { const s = sessions.get(m.from); if (!s) return; if (s.pc && s.pc.remoteDescription) { try { await s.pc.addIceCandidate(m.candidate); } catch (_) {} } else s.pendingIce.push(m.candidate); break; }
+    case 'ice': { const s = sessions.get(m.from); if (!s) return; if (m.candidate && m.candidate.candidate) (s.iceRemote = s.iceRemote || []).push(summarise(m.candidate.candidate)); if (s.pc && s.pc.remoteDescription) { try { await s.pc.addIceCandidate(m.candidate); } catch (_) {} } else s.pendingIce.push(m.candidate); break; }
     case 'error': if (m.code === 'rate_limited') $('sheetStatus').textContent = 'Too many attempts; wait a few minutes'; break;
   }
 }
@@ -799,9 +799,10 @@ async function acceptOffer(peerId, sdp) {
   if (s.pc) { try { s.pc.close(); } catch (_) {} }
   const pc = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle', rtcpMuxPolicy: 'require' });
   s.pc = pc;
-  pc.onicecandidate = (e) => { if (e.candidate) send({ type: 'ice', to: peerId, candidate: e.candidate.toJSON() }); };
+  s.iceLocal = []; s.iceRemote = [];
+  pc.onicecandidate = (e) => { if (e.candidate) { s.iceLocal.push(summarise(e.candidate.candidate)); send({ type: 'ice', to: peerId, candidate: e.candidate.toJSON() }); } };
   pc.ontrack = (e) => { const w = findWin(peerId); if (!w) return; if (!w.video.srcObject) w.video.srcObject = e.streams[0] || new MediaStream([e.track]); else if (!e.streams[0]) w.video.srcObject.addTrack(e.track); w.video.play().catch(() => {}); };
-  pc.onconnectionstatechange = () => { const w = findWin(peerId); if (!w) return; const st = pc.connectionState; if (st === 'failed') { w.overlay.querySelector('.msg').textContent = 'Connection failed'; w.overlay.classList.remove('gone'); } else if (st === 'disconnected') { w.overlay.querySelector('.msg').textContent = 'Reconnecting\u2026'; w.overlay.classList.remove('gone'); } else if (st === 'connected') { w.overlay.querySelector('.msg').textContent = 'Starting video\u2026'; } };
+  pc.onconnectionstatechange = () => { const w = findWin(peerId); if (!w) return; const st = pc.connectionState; if (st === 'failed') { console.warn('[panelcast] ICE failed', { local: s.iceLocal, remote: s.iceRemote }); w.overlay.querySelector('.msg').textContent = 'Connection failed \u2014 ' + iceDiagnosis(s.iceLocal, s.iceRemote); w.overlay.querySelector('.spinner').style.display = 'none'; w.overlay.classList.remove('gone'); } else if (st === 'disconnected') { w.overlay.querySelector('.msg').textContent = 'Reconnecting\u2026'; w.overlay.classList.remove('gone'); } else if (st === 'connected') { w.overlay.querySelector('.msg').textContent = 'Starting video\u2026'; } };
   await pc.setRemoteDescription({ type: 'offer', sdp });
   for (const c of s.pendingIce) { try { await pc.addIceCandidate(c); } catch (_) {} } s.pendingIce = [];
   const answer = await pc.createAnswer(); await pc.setLocalDescription(answer);
@@ -816,6 +817,52 @@ function startStats(peerId) {
     rep.forEach((r) => { if (r.type === 'inbound-rtp' && r.kind === 'video') { let kbps = 0; if (lastTs) kbps = Math.round((r.bytesReceived - lastBytes) * 8 / (r.timestamp - lastTs)); lastBytes = r.bytesReceived; lastTs = r.timestamp; if (r.frameWidth) w.chrome.querySelector('.info').textContent = `${r.frameWidth}\u00d7${r.frameHeight} ${Math.round(r.framesPerSecond || 0)}fps ${(kbps / 1000).toFixed(1)}Mb`; } });
   }, 2000);
 }
+function summarise(str) { const typ = (str.match(/ typ (\w+)/) || [])[1] || '?'; const addr = str.split(' ')[4] || ''; return { typ, mdns: /\.local$/i.test(addr) }; }
+function iceDiagnosis(L, R) {
+  const fmt = (arr) => { const c = {}; for (const x of arr) { const k = x.typ + (x.mdns ? ' (hidden .local)' : ''); c[k] = (c[k] || 0) + 1; } return Object.entries(c).map(([k, v]) => `${v} ${k}`).join(', ') || 'none'; };
+  let hint;
+  if (!R.length) hint = 'the sender offered no addresses.';
+  else if (L.some((x) => x.mdns) && !L.some((x) => x.typ === 'host' && !x.mdns)) hint = 'this browser hid its local address (.local) and the network blocks the discovery needed to resolve it. Use "Improve connectivity" on the + sheet, or a TURN relay.';
+  else hint = 'the two devices could not reach each other (client isolation, VPN or firewall). A TURN relay fixes this.';
+  return `${hint} (board: ${fmt(L)} \u00b7 sender: ${fmt(R)})`;
+}
+
+/**
+ * Chrome (and Safari) replace a page's LAN IP in ICE candidates with an
+ * mDNS ".local" name unless the origin holds camera or microphone
+ * permission. Many Wi-Fi networks do not pass mDNS between clients, so the
+ * phone can never resolve that name and the only remaining path is a STUN
+ * reflexive address through the router - which most routers refuse to
+ * hairpin. Result: "could not establish a direct connection" on a network
+ * where the Android panel (which has a real IP) works fine.
+ *
+ * Gather our own candidates at boot with a throwaway connection; if every
+ * host candidate is mDNS, offer a one-time microphone permission grant. The
+ * track is stopped immediately - nothing is recorded - but the permission
+ * persists for this origin and Chrome then exposes the real address.
+ */
+let hostIsHidden = false;
+async function checkOwnCandidates() {
+  try {
+    const pc = new RTCPeerConnection({ iceServers });
+    pc.createDataChannel('probe');
+    const hosts = [];
+    const done = new Promise((res) => { pc.onicecandidate = (e) => { if (!e.candidate) return res(); const c = summarise(e.candidate.candidate); if (c.typ === 'host') hosts.push(c); }; setTimeout(res, 2500); });
+    await pc.setLocalDescription(await pc.createOffer()); await done; pc.close();
+    hostIsHidden = hosts.length > 0 && hosts.every((h) => h.mdns);
+    const btn = $('unlockBtn'); if (btn) btn.classList.toggle('hidden', !hostIsHidden);
+    console.info('[panelcast] host candidates', hosts, hostIsHidden ? '(hidden behind mDNS)' : '');
+  } catch (e) { console.warn('candidate probe failed', e); }
+}
+async function unlockConnectivity() {
+  try {
+    const st = await navigator.mediaDevices.getUserMedia({ audio: true });
+    st.getTracks().forEach((t) => t.stop());
+    toast('Thanks \u2014 this browser will now share its network address with senders');
+    await checkOwnCandidates();
+  } catch (_) { toast('Permission was not granted; a TURN relay is the alternative'); }
+}
+
 function updateCount() { const n = windows.length; $('sheetCount').textContent = (n === 0 ? '' : n === 1 ? '1 source connected' : `${n} sources connected`) + (n >= maxSources ? ' \u2014 room is full' : ''); }
 
 function renderQr(url) {
@@ -835,4 +882,6 @@ $('sheet').addEventListener('click', (e) => { if (e.target === $('sheet')) hideS
 resize(); setTool('pen'); updateBadge(); onHistory();
 connectSignaling();
 showSheet();
+checkOwnCandidates();
+$('unlockBtn').onclick = unlockConnectivity;
 window.addEventListener('beforeunload', () => { send({ type: 'bye' }); });

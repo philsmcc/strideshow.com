@@ -168,6 +168,9 @@ canvas#ink.text { cursor: text; }
   padding: 1.2vmin 4vmin; font-size: 1.8vmin; cursor: pointer;
 }
 .sheet .card.flash { border-color: var(--ok); }
+.sheet .unlock { margin-top: 1.5vmin; padding: 1.2vmin 1.6vmin; border-radius: 12px; background: rgba(224,160,58,0.14); border: 1px solid rgba(224,160,58,0.5); font-size: 1.6vmin; line-height: 1.5; }
+.sheet .unlock button { margin: 0 0.8vmin; border: 0; border-radius: 999px; background: var(--warn); color: #000; font-weight: 600; padding: 0.6vmin 1.6vmin; font-size: 1.6vmin; cursor: pointer; }
+.sheet .unlock .small { display: block; color: var(--muted); font-size: 1.4vmin; }
 
 /* ---- text entry -------------------------------------------------------- */
 .textbox { position: fixed; z-index: 25; }

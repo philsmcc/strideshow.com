@@ -130,6 +130,7 @@ export class Sender {
 
       case 'ice':
         if (!msg.candidate) return;
+        if (msg.candidate.candidate) this._iceRemote.push(summariseCandidate(msg.candidate.candidate));
         if (!this.pc || !this.pc.remoteDescription) {
           this.pendingIce.push(msg.candidate);
         } else {
@@ -153,8 +154,14 @@ export class Sender {
       rtcpMuxPolicy: 'require',
     });
 
+    // Remember what ICE had to work with, so a failure can say WHY instead
+    // of just "could not connect".
+    this._iceLocal = []; this._iceRemote = [];
     this.pc.onicecandidate = (ev) => {
-      if (ev.candidate) this._send({ type: 'ice', candidate: ev.candidate.toJSON() });
+      if (ev.candidate) {
+        this._iceLocal.push(summariseCandidate(ev.candidate.candidate));
+        this._send({ type: 'ice', candidate: ev.candidate.toJSON() });
+      }
     };
 
     this.pc.onconnectionstatechange = () => {
@@ -163,8 +170,9 @@ export class Sender {
         this.onState('live');
         this._startStats();
       } else if (st === 'failed') {
-        // Almost always a symmetric-NAT / client-isolation network with no TURN.
-        this.onState('error', 'Could not establish a direct connection. Try the same Wi-Fi network as the display.');
+        const diag = this._iceDiagnosis();
+        console.warn('[panelcast] ICE failed', { local: this._iceLocal, remote: this._iceRemote });
+        this.onState('error', 'Could not establish a direct connection. ' + diag);
       } else if (st === 'disconnected') {
         this.onState('reconnecting');
       }
@@ -300,6 +308,33 @@ export class Sender {
     }, 1000);
   }
 
+  /**
+   * Human-readable reason for an ICE failure, from the candidate types each
+   * side offered. The common cases on a classroom/office network:
+   *  - the display is a browser that hid its LAN address behind an mDNS
+   *    ".local" name (Chrome does this for pages without camera permission)
+   *    and the Wi-Fi blocks mDNS between clients, so it never resolves;
+   *  - both sides have LAN addresses but Wi-Fi client isolation, a VPN, or a
+   *    firewall stops them meeting.
+   * Either way the fix is a TURN relay; this just says which one it was.
+   */
+  _iceDiagnosis() {
+    const L = this._iceLocal || [], R = this._iceRemote || [];
+    const fmt = (arr) => {
+      const c = {};
+      for (const x of arr) { const k = x.typ + (x.mdns ? ' (hidden .local)' : ''); c[k] = (c[k] || 0) + 1; }
+      return Object.entries(c).map(([k, v]) => `${v} ${k}`).join(', ') || 'none';
+    };
+    let hint;
+    if (!R.length) hint = 'The display sent no network addresses at all - its WebRTC may not have started.';
+    else if (R.some((x) => x.mdns) && !R.some((x) => x.typ === 'host' && !x.mdns)) {
+      hint = 'The display hid its local address behind a ".local" name and this network blocks the peer discovery (mDNS) needed to resolve it. The STUN fallback could not loop back through the router either. A TURN relay fixes this.';
+    } else if (L.some((x) => x.typ === 'host') && R.some((x) => x.typ === 'host' && !x.mdns)) {
+      hint = 'Both devices had local addresses but could not reach each other - usually Wi-Fi client isolation, a VPN on one device, or a firewall. A TURN relay fixes this.';
+    } else hint = 'This network needs a TURN relay.';
+    return `${hint} (you: ${fmt(L)} \u00b7 display: ${fmt(R)})`;
+  }
+
   _send(obj) {
     if (this.ws && this.ws.readyState === 1) this.ws.send(JSON.stringify(obj));
   }
@@ -314,6 +349,13 @@ export class Sender {
       for (const t of this.stream.getTracks()) { try { t.stop(); } catch (_) {} }
     }
   }
+}
+
+/** Pull type and address class out of an ICE candidate string. */
+export function summariseCandidate(str) {
+  const typ = (str.match(/ typ (\w+)/) || [])[1] || '?';
+  const addr = (str.split(' ')[4] || '');
+  return { typ, mdns: /\.local$/i.test(addr), ipv6: addr.includes(':'), relay: typ === 'relay' };
 }
 
 export function errorText(code) {
