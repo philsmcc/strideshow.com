@@ -1134,7 +1134,11 @@ function iceDiagnosis(L, R) {
 let hostIsHidden = false;
 async function checkOwnCandidates() {
   try {
-    const pc = new RTCPeerConnection({ iceServers });
+    // This probe only needs host candidates to detect mDNS, so do not hand it
+    // the STUN/TURN list: every board load would otherwise open (and then
+    // abandon) a TURN allocation, needlessly consuming relay capacity that
+    // real senders need.
+    const pc = new RTCPeerConnection({ iceServers: [] });
     pc.createDataChannel('probe');
     const hosts = [];
     const done = new Promise((res) => { pc.onicecandidate = (e) => { if (!e.candidate) return res(); const c = summarise(e.candidate.candidate); if (c.typ === 'host') hosts.push(c); }; setTimeout(res, 2500); });
