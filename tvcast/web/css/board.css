@@ -108,10 +108,6 @@ canvas#ink.text { cursor: text; }
 .tb:hover { background: rgba(255,255,255,0.08); }
 .tb.on { background: var(--accent); }
 .tb.add { background: var(--accent); font-size: calc(var(--u) * 0.6); font-weight: 300; }
-.tb.demo {
-  width: auto; padding: 0 calc(var(--u) * 0.3); font-size: calc(var(--u) * 0.24);
-  background: rgba(61,139,253,0.85); font-weight: 650;
-}
 .tb.badge { width: auto; padding: 0 calc(var(--u) * 0.3); font-size: calc(var(--u) * 0.26); background: rgba(255,255,255,0.1); }
 .tb.locked { background: var(--warn); }
 .tb:disabled { opacity: 0.35; }

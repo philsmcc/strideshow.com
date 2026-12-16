@@ -724,7 +724,10 @@ window.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
   if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); redo(); return; }
   if (e.key === 'Delete' || e.key === 'Backspace') { if (selection) { const p = page(); removeMany(p.strokes.filter((s) => selection.strokes.has(s.id)), p.shapes.filter((s) => selection.shapes.has(s.id)), p.texts.filter((t) => selection.texts.has(t.id))); selection = null; drawInk(); } return; }
-  if (e.key === 'Escape') { hidePop(); hideSheet(); $('pages').classList.add('hidden'); selection = null; drawInk(); return; }
+  if (e.key === 'Escape') { const full = windows.find((w) => w.full); if (full) { toggleFull(full); return; } hidePop(); hideSheet(); $('pages').classList.add('hidden'); selection = null; drawInk(); return; }
+  // Hidden convenience for demos: arrange the connected sources. There is
+  // deliberately no on-screen "demo" control.
+  if (k === 'd' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); demoLayout(); return; }
   const map = { p: 'pen', h: 'highlighter', e: 'eraser', l: 'laser', s: 'shape', t: 'text', v: 'select', ' ': 'pan' };
   if (map[k] && !e.ctrlKey && !e.metaKey) { e.preventDefault(); setTool(map[k]); }
   if (k === '+' || k === '=') zoomBy(1.25); if (k === '-') zoomBy(0.8); if (k === '0') { const p = page(); p.vx = 0; p.vy = 0; p.scale = 1; drawAll(); }
@@ -767,7 +770,6 @@ $('tbClear').onclick = () => { const p = page(); if (!p.strokes.length && !p.sha
 $('tbAdd').onclick = showSheet;
 $('tbPages').onclick = togglePages;
 $('tbTile').onclick = tileAll;
-$('tbDemo').onclick = demoLayout;
 $('tbFit').onclick = fitToContent;
 $('tbLock').onclick = () => { lockCanvas = !lockCanvas; $('tbLock').classList.toggle('locked', lockCanvas); toast(lockCanvas ? 'Canvas locked: pan and zoom off' : 'Canvas unlocked'); };
 $('tbSave').onclick = savePng;
@@ -868,7 +870,7 @@ function chromeButtonAt(x, y) {
   const hit = windowAt(x, y);
   if (!hit) return null;
   const w = hit.w;
-  if (w.full || !w.chromeVisible) return null;
+  if (!w.chromeVisible) return null;
   if (!w.overlay.classList.contains('gone')) return null; // connecting overlay covers it
   for (const cls of ['mute', 'full', 'close']) {
     const b = w.chrome.querySelector('.' + cls);
@@ -912,23 +914,24 @@ function addWindow(peerId, role, label) {
   chrome.querySelector('.mute').classList.toggle('muted', w.muted);
   chrome.querySelector('.close').onclick = () => { send({ type: 'kick', peerId }); removeWindow(peerId); };
   chrome.querySelector('.full').onclick = () => toggleFull(w);
+  updateFullButton(w);
   chrome.querySelector('.mute').onclick = (e) => { setMuted(w, !w.muted); e.stopPropagation(); };
   video.addEventListener('loadedmetadata', () => { if (video.videoWidth && video.videoHeight) { w.aspect = video.videoWidth / video.videoHeight; if (!w.full) { w.h = w.w / w.aspect; placeWin(w); } } });
   video.addEventListener('playing', () => overlay.classList.add('gone'));
-  windows.push(w); placeWin(w); showChrome(); updateDemoButton(); return w;
+  windows.push(w); placeWin(w); showChrome(); return w;
 }
 function setMuted(w, muted) {
   w.muted = muted;
   if (!muted) for (const o of windows) if (o !== w && !o.muted) { o.muted = true; o.video.muted = true; o.chrome.querySelector('.mute').classList.add('muted'); }
   w.video.muted = muted;
   w.chrome.querySelector('.mute').classList.toggle('muted', muted);
-}function removeWindow(peerId) { const i = windows.findIndex((w) => w.peerId === peerId); if (i < 0) return; const [w] = windows.splice(i, 1); winGestures.delete(w); cancelWinPressesFor(w); w.el.remove(); try { w.video.srcObject = null; } catch (_) {} updateDemoButton(); }
+}function removeWindow(peerId) { const i = windows.findIndex((w) => w.peerId === peerId); if (i < 0) return; const [w] = windows.splice(i, 1); winGestures.delete(w); cancelWinPressesFor(w); w.el.remove(); try { w.video.srcObject = null; } catch (_) {} }
 function findWin(peerId) { return windows.find((w) => w.peerId === peerId); }
 function placeWin(w) { w.el.style.width = w.w + 'px'; w.el.style.height = w.h + 'px'; w.el.style.transform = `translate(${w.x}px, ${w.y}px) rotate(${w.rot}deg) scale(${w.scale})`; w.chromeH = w.chrome.offsetHeight || 48; }
 function layoutWins() { /* windows are screen-anchored, not board-anchored, so nothing to do on pan */ }
 function clampWin(w) { const vw = w.w * w.scale, vh = w.h * w.scale, min = 80; w.x = Math.max(-vw + min, Math.min(W - min, w.x)); w.y = Math.max(0, Math.min(H - min, w.y)); placeWin(w); }
 function bringToFront(w) { winLayer.appendChild(w.el); }
-function showChrome() { for (const w of windows) { w.chrome.classList.remove('hide'); w.el.classList.add('chrome-on'); w.chromeVisible = true; } clearTimeout(chromeTimer); chromeTimer = setTimeout(() => { for (const w of windows) { w.chrome.classList.add('hide'); w.el.classList.remove('chrome-on'); w.chromeVisible = false; } }, 3500); }
+function showChrome() { for (const w of windows) { w.chrome.classList.remove('hide'); w.el.classList.add('chrome-on'); w.chromeVisible = true; } clearTimeout(chromeTimer); chromeTimer = setTimeout(() => { for (const w of windows) { if (w.full) continue; w.chrome.classList.add('hide'); w.el.classList.remove('chrome-on'); w.chromeVisible = false; } }, 3500); }
 
 
 /** Window under a screen point (topmost first) + point in window-local coords. */
@@ -961,7 +964,16 @@ function bakeScale(w) { if (Math.abs(w.scale - 1) < 0.001) return; const cx = w.
 function toggleFull(w) {
   if (w.full) { Object.assign(w, w.saved); w.full = false; w.saved = null; }
   else { for (const o of windows) if (o.full) toggleFull(o); w.saved = { x: w.x, y: w.y, w: w.w, h: w.h, rot: w.rot, scale: w.scale }; w.full = true; w.x = 0; w.y = 0; w.w = W; w.h = H; w.rot = 0; w.scale = 1; bringToFront(w); }
+  updateFullButton(w);
   w.el.style.transition = 'transform 200ms, width 200ms, height 200ms'; placeWin(w); setTimeout(() => { w.el.style.transition = ''; }, 220);
+  // A maximized source keeps its controls on screen; in particular the user
+  // must always be able to restore it.
+  showChrome();
+}
+function updateFullButton(w) {
+  const b = w.chrome.querySelector('.full');
+  b.textContent = w.full ? '❐' : '⛶';
+  b.title = w.full ? 'Restore' : 'Fullscreen';
 }
 /**
  * One-click layout for the classic demo: a camera and two computers on the
@@ -1009,14 +1021,6 @@ function demoLayout() {
   });
   showChrome();
 }
-function updateDemoButton() {
-  const b = $('tbDemo'); if (!b) return;
-  b.disabled = windows.length === 0;
-  b.title = windows.length
-    ? `Demo layout (${windows.length} source${windows.length === 1 ? '' : 's'})`
-    : 'Demo layout (no sources yet)';
-}
-
 function tileAll() {
   const ws = windows.filter((w) => !w.full); if (!ws.length) return;
   const n = ws.length, cols = Math.ceil(Math.sqrt(n)), rows = Math.ceil(n / cols), pad = 16, top = 72;
@@ -1165,7 +1169,7 @@ $('sheet').addEventListener('click', (e) => { if (e.target === $('sheet')) hideS
 // Boot
 // ---------------------------------------------------------------------------
 
-resize(); setTool('pen'); updateBadge(); onHistory(); updateDemoButton();
+resize(); setTool('pen'); updateBadge(); onHistory();
 connectSignaling();
 showSheet();
 checkOwnCandidates();
