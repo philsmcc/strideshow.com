@@ -33,7 +33,30 @@ canvas#ink.text { cursor: text; }
   transform-origin: center center;
   will-change: transform;
 }
+/* The window currently being dragged/pinched/resized. */
+.win.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(61,139,253,0.55), 0 16px 48px rgba(0,0,0,0.65);
+}
 .win video { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
+/* Corner resize grips. They are visible while the window is active or its
+   chrome is showing, and only become interactive through the ink layer's
+   hit-testing, so they never steal a pointer from ink. */
+.win .rz {
+  position: absolute; width: 26px; height: 26px; z-index: 3;
+  opacity: 0; transition: opacity 180ms; pointer-events: none;
+}
+.win .rz::before {
+  content: ''; position: absolute; width: 14px; height: 14px;
+  border-color: rgba(255,255,255,0.95); border-style: solid; border-width: 0;
+  filter: drop-shadow(0 0 2px rgba(0,0,0,0.9));
+}
+.win .rz.tl { left: 2px; top: 2px; } .win .rz.tl::before { left: 3px; top: 3px; border-left-width: 3px; border-top-width: 3px; border-top-left-radius: 8px; }
+.win .rz.tr { right: 2px; top: 2px; } .win .rz.tr::before { right: 3px; top: 3px; border-right-width: 3px; border-top-width: 3px; border-top-right-radius: 8px; }
+.win .rz.bl { left: 2px; bottom: 2px; } .win .rz.bl::before { left: 3px; bottom: 3px; border-left-width: 3px; border-bottom-width: 3px; border-bottom-left-radius: 8px; }
+.win .rz.br { right: 2px; bottom: 2px; } .win .rz.br::before { right: 3px; bottom: 3px; border-right-width: 3px; border-bottom-width: 3px; border-bottom-right-radius: 8px; }
+.win.chrome-on .rz, .win.active .rz { opacity: 1; }
+.win .chrome .grip { font-size: 18px; color: rgba(255,255,255,0.7); cursor: grab; }
 .win .chrome {
   position: absolute; left: 0; right: 0; top: 0;
   display: flex; align-items: center; gap: 8px;
@@ -85,6 +108,10 @@ canvas#ink.text { cursor: text; }
 .tb:hover { background: rgba(255,255,255,0.08); }
 .tb.on { background: var(--accent); }
 .tb.add { background: var(--accent); font-size: calc(var(--u) * 0.6); font-weight: 300; }
+.tb.demo {
+  width: auto; padding: 0 calc(var(--u) * 0.3); font-size: calc(var(--u) * 0.24);
+  background: rgba(61,139,253,0.85); font-weight: 650;
+}
 .tb.badge { width: auto; padding: 0 calc(var(--u) * 0.3); font-size: calc(var(--u) * 0.26); background: rgba(255,255,255,0.1); }
 .tb.locked { background: var(--warn); }
 .tb:disabled { opacity: 0.35; }

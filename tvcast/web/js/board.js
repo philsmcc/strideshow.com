@@ -336,9 +336,14 @@ let selection = null, marquee = null, marqueePointer = -1, selDrag = null;
 const live = new Map(); // pointerId -> in-progress gesture
 const PALM_PX = 48;      // touch width above which a contact is a palm
 
-const win = { pinch: null, drag: null, press: null }; // window gestures
-let pinch = null;        // canvas pinch
-let recentDown = { id: -1, t: 0 };
+// Window manipulation. There is one gesture per window, so two people can move
+// two windows at once. A gesture is { mode: 'drag'|'pinch'|'resize', ids, ... }.
+const winGestures = new Map(); // window -> gesture
+const winPress = new Map();    // pointerId -> pending long-press on a window body
+const LONG_PRESS_MS = 420;
+const RESIZE_ZONE_PX = 52;     // bottom-corner touch target, in screen pixels
+const MIN_WIN_W = 200;         // smallest a window can be resized to
+let pinch = null;              // canvas pinch (two fingers on paper)
 
 function setTool(t) {
   tool = t; selection = null; marquee = null;
@@ -346,6 +351,7 @@ function setTool(t) {
   ink.className = t;
   drawInk();
 }
+
 function selBounds() { let b = null; const p = page(); for (const s of p.strokes) if (selection.strokes.has(s.id)) b = union(b, strokeBounds(s)); for (const s of p.shapes) if (selection.shapes.has(s.id)) b = union(b, shapeBounds(s)); for (const t of p.texts) if (selection.texts.has(t.id)) b = union(b, textBounds(t)); return b; }
 
 ink.addEventListener('pointerdown', onDown);
@@ -355,42 +361,189 @@ ink.addEventListener('pointercancel', onUp);
 ink.addEventListener('wheel', onWheel, { passive: false });
 ink.addEventListener('contextmenu', (e) => e.preventDefault());
 
+// --- window gesture helpers ---------------------------------------------------
+
+function cancelWinPress(id) {
+  const p = winPress.get(id); if (!p) return;
+  clearTimeout(p.timer); winPress.delete(id);
+}
+function cancelWinPressesFor(w) {
+  for (const [id, p] of winPress) if (p.w === w) cancelWinPress(id);
+}
+/** The gesture that currently owns this pointer, if any. */
+function winGestureFor(id) {
+  for (const [w, g] of winGestures) if (g.ids.includes(id)) return { w, g };
+  return null;
+}
+// Map between screen pixels and a window's unscaled local coordinates. Both
+// account for the window's rotation and current visual scale.
+function localToScreen(w, lx, ly) {
+  const cx = w.x + w.w / 2, cy = w.y + w.h / 2, a = w.rot * Math.PI / 180;
+  const dx = (lx - w.w / 2) * w.scale, dy = (ly - w.h / 2) * w.scale;
+  return [cx + dx * Math.cos(a) - dy * Math.sin(a), cy + dx * Math.sin(a) + dy * Math.cos(a)];
+}
+function screenToLocal(w, x, y) {
+  const cx = w.x + w.w / 2, cy = w.y + w.h / 2, a = -w.rot * Math.PI / 180;
+  const dx = x - cx, dy = y - cy;
+  return [
+    (dx * Math.cos(a) - dy * Math.sin(a)) / w.scale + w.w / 2,
+    (dx * Math.sin(a) + dy * Math.cos(a)) / w.scale + w.h / 2,
+  ];
+}
+/** Which resize corner (if any) a window-local point is in. */
+function resizeEdgeAt(w, lx, ly) {
+  const z = RESIZE_ZONE_PX / w.scale;
+  const l = lx < z, r = lx > w.w - z, t = ly < z, b = ly > w.h - z;
+  if (t && l) return 'tl';
+  if (t && r) return 'tr';
+  if (b && l) return 'bl';
+  if (b && r) return 'br';
+  return null;
+}
+function beginWinDrag(w, id, x, y) {
+  if (w.full) return;
+  cancelWinPressesFor(w);
+  bringToFront(w);
+  w.el.classList.add('active');
+  winGestures.set(w, { mode: 'drag', ids: [id], lx: x, ly: y, downX: x, downY: y, t0: performance.now(), moved: false });
+}
+function beginWinPinch(w, idA, idB) {
+  if (w.full) return;
+  cancelWinPressesFor(w);
+  bringToFront(w);
+  w.el.classList.add('active');
+  const a = lastPointer.get(idA) || [0, 0], b = lastPointer.get(idB) || [0, 0];
+  winGestures.set(w, {
+    mode: 'pinch', ids: [idA, idB],
+    pos: new Map([[idA, a], [idB, b]]),
+    startDist: Math.max(1, Math.hypot(b[0] - a[0], b[1] - a[1])),
+    startAngle: Math.atan2(b[1] - a[1], b[0] - a[0]) * 180 / Math.PI,
+    startScale: w.scale, startRot: w.rot,
+    startCX: w.x + w.w / 2, startCY: w.y + w.h / 2,
+    startMidX: (a[0] + b[0]) / 2, startMidY: (a[1] + b[1]) / 2,
+  });
+}
+function beginWinResize(w, id, x, y, edge) {
+  if (w.full) return;
+  cancelWinPressesFor(w);
+  bringToFront(w);
+  bakeScale(w); // resizing works in real pixels, not visual scale
+  w.el.classList.add('active');
+  // The opposite corner stays anchored; the dragged corner follows the
+  // pointer. Using distances keeps this correct even when rotated.
+  const ax = edge.includes('l') ? w.w : 0, ay = edge.includes('t') ? w.h : 0;
+  const anchor = localToScreen(w, ax, ay);
+  const cx = w.x + w.w / 2, cy = w.y + w.h / 2;
+  winGestures.set(w, {
+    mode: 'resize', ids: [id], edge,
+    anchorX: anchor[0], anchorY: anchor[1],
+    offX: cx - anchor[0], offY: cy - anchor[1],
+    startDist: Math.max(8, Math.hypot(x - anchor[0], y - anchor[1])),
+    startW: w.w, startH: w.h,
+  });
+}
+function winResizeMove(w, g, x, y) {
+  const dist = Math.hypot(x - g.anchorX, y - g.anchorY);
+  let s = dist / g.startDist;
+  s = Math.max(MIN_WIN_W / g.startW, Math.min(W * 1.4 / g.startW, s));
+  const nw = g.startW * s, nh = g.startH * s;
+  const cx = g.anchorX + g.offX * s, cy = g.anchorY + g.offY * s;
+  w.w = nw; w.h = nh; w.x = cx - nw / 2; w.y = cy - nh / 2;
+  placeWin(w);
+}
+/** Promote a window body's long-press into a drag, cancelling its ink. */
+function promoteWindowPress(p) {
+  const cur = lastPointer.get(p.id);
+  live.delete(p.id); // discard the dot made while holding
+  beginWinDrag(p.w, p.id, cur ? cur[0] : p.x, cur ? cur[1] : p.y);
+  showChrome(); drawInk();
+}
+function updateHoverCursor(x, y) {
+  let cur = '';
+  const hit = windowAt(x, y);
+  if (hit) {
+    const { w, lx, ly } = hit;
+    if (w.chromeVisible && chromeButtonAt(x, y)) cur = 'pointer';
+    else {
+      const edge = resizeEdgeAt(w, lx, ly);
+      if (edge) cur = (edge === 'tl' || edge === 'br') ? 'nwse-resize' : 'nesw-resize';
+      else if (ly < w.chromeH) cur = 'grab';
+    }
+  }
+  ink.style.cursor = cur; // '' restores the CSS tool cursor
+}
 function onDown(e) {
   ink.setPointerCapture(e.pointerId);
   const x = e.clientX, y = e.clientY, now = e.timeStamp;
+  // Record this pointer before any gesture may pair with it.
+  lastPointer.set(e.pointerId, [x, y]);
   hidePop();
 
   // --- window gestures first -------------------------------------------
   const hit = windowAt(x, y);
   if (hit) {
     const { w, lx, ly } = hit;
-    if (win.pinch) return; // third finger during a window pinch: ignore
-    if (win.drag && win.drag.w === w) { beginWinPinch(w, win.drag.id, e.pointerId); return; }
-    // Two fingers landing in the same window within 250ms = window pinch,
-    // even if the first one had begun inking.
-    if (!win.drag && recentDown.id >= 0 && recentDown.id !== e.pointerId && now - recentDown.t < 250) {
-      const first = live.get(recentDown.id);
-      if (first && windowAt(first.lastX, first.lastY)?.w === w) { live.delete(recentDown.id); bringToFront(w); beginWinPinch(w, recentDown.id, e.pointerId); return; }
+    const wasChrome = w.chromeVisible;
+    showChrome();
+    // Chrome buttons sit under the ink canvas, so hit-test them explicitly.
+    // Only buttons that were already visible count: a tap that reveals a
+    // faded strip must not also press whatever button is under the finger.
+    if (wasChrome) {
+      const btn = chromeButtonAt(x, y);
+      if (btn) { btn.click(); return; }
     }
-    if (ly < w.chromeH && w.chromeVisible) { bringToFront(w); win.drag = { w, id: e.pointerId, lx: x, ly: y }; return; }
+    const existing = winGestures.get(w);
+    if (existing) {
+      // Second finger on a window that is already being dragged: pinch.
+      if (existing.mode === 'drag') {
+        const first = existing.ids[0];
+        live.delete(first); cancelWinPress(first);
+        beginWinPinch(w, first, e.pointerId);
+      }
+      return; // pinch/resize already owns this window
+    }
+    // Two fingers in one window: pinch, even if the first one started inking
+    // or has been down a while. Take it away from the ink layer so no stroke
+    // is left behind.
+    const otherPointer = [...live.entries()].find(([, l]) => l.startWin === w);
+    if (otherPointer) {
+      const [otherId] = otherPointer;
+      live.delete(otherId); cancelWinPress(otherId);
+      beginWinPinch(w, otherId, e.pointerId);
+      return;
+    }
+    // Corner handles resize. They stay active even when the chrome has faded
+    // so a finger always knows where they are.
+    const edge = resizeEdgeAt(w, lx, ly);
+    if (edge) { beginWinResize(w, e.pointerId, x, y, edge); return; }
+    // Title strip always moves the window, even when the chrome has faded out
+    // (a tap with no drag just brings the strip back).
+    if (ly < w.chromeH) { beginWinDrag(w, e.pointerId, x, y); return; }
     // Body: long-press picks the window up; until then it inks.
-    win.press = { w, id: e.pointerId, x, y, timer: setTimeout(() => { if (win.press && win.press.id === e.pointerId) { live.delete(e.pointerId); bringToFront(w); win.drag = { w, id: e.pointerId, lx: x, ly: y }; win.press = null; showChrome(); drawInk(); } }, 420) };
+    winPress.set(e.pointerId, {
+      w, id: e.pointerId, x, y,
+      timer: setTimeout(() => { const p = winPress.get(e.pointerId); if (p) { winPress.delete(e.pointerId); promoteWindowPress(p); } }, LONG_PRESS_MS),
+    });
   }
   // Right / middle mouse button pans.
   if (e.pointerType === 'mouse' && e.button !== 0) { beginPinch([e.pointerId], e); return; }
 
   // --- canvas pinch ------------------------------------------------------
-  if (!pinch && live.size === 1 && !lockCanvas) {
+  // Only when both fingers are on paper: a second finger on a window belongs
+  // to that window, not to a canvas zoom.
+  if (!hit && !pinch && live.size === 1 && !lockCanvas) {
     const other = [...live.values()][0];
-    if (now - other.t0 < 250 && Math.hypot(x - other.x0, y - other.y0) < Math.min(W, H) * 0.35 && !other.palm) { live.delete(other.id); beginPinch([other.id, e.pointerId], e); return; }
+    if (now - other.t0 < 400 && !other.palm && !windowAt(other.x0, other.y0)
+        && Math.hypot(x - other.x0, y - other.y0) < Math.min(W, H) * 0.35) {
+      live.delete(other.id); cancelWinPress(other.id); beginPinch([other.id, e.pointerId], e); return;
+    }
   }
   if (pinch) return;
   if (tool === 'pan' && !lockCanvas) { beginPinch([e.pointerId], e); return; }
 
-  recentDown = { id: e.pointerId, t: now };
   const palm = e.pointerType === 'touch' && e.width >= PALM_PX;
   const kind = palm || tool === 'eraser' ? 'eraser' : tool === 'highlighter' ? 'highlighter' : tool === 'laser' ? 'laser' : tool === 'shape' ? 'shape' : tool === 'pen' ? 'pen' : tool;
-  const l = { id: e.pointerId, kind, color: inkColor, w: (kind === 'highlighter' ? hlW : penW) / page().scale, pts: [], t0: now, x0: x, y0: y, lastX: x, lastY: y, palm, curX: 0, curY: 0, erased: { strokes: new Map(), shapes: new Map(), texts: new Map() } };
+  const l = { id: e.pointerId, kind, color: inkColor, w: (kind === 'highlighter' ? hlW : penW) / page().scale, pts: [], t0: now, x0: x, y0: y, lastX: x, lastY: y, palm, curX: 0, curY: 0, startWin: hit ? hit.w : null, erased: { strokes: new Map(), shapes: new Map(), texts: new Map() } };
   live.set(e.pointerId, l);
   const bx = toBX(x), by = toBY(y);
   switch (kind) {
@@ -408,12 +561,30 @@ function onDown(e) {
   }
   drawInk();
 }
-
 function onMove(e) {
   const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
-  if (win.press) { const p = win.press; if (p.id === e.pointerId && Math.hypot(e.clientX - p.x, e.clientY - p.y) > 10) { clearTimeout(p.timer); win.press = null; } }
-  if (win.drag && win.drag.id === e.pointerId) { const d = win.drag; d.w.x += e.clientX - d.lx; d.w.y += e.clientY - d.ly; d.lx = e.clientX; d.ly = e.clientY; placeWin(d.w); return; }
-  if (win.pinch && (win.pinch.ids[0] === e.pointerId || win.pinch.ids[1] === e.pointerId)) { win.pinch.pos.set(e.pointerId, [e.clientX, e.clientY]); winPinchMove(); return; }
+  // Hover cursor for mouse users: grab on the title strip, resize on corners.
+  if (e.pointerType === 'mouse' && e.buttons === 0) updateHoverCursor(e.clientX, e.clientY);
+  // Cancel a pending long-press as soon as the finger moves.
+  const wp = winPress.get(e.pointerId);
+  if (wp && Math.hypot(e.clientX - wp.x, e.clientY - wp.y) > 10) cancelWinPress(e.pointerId);
+  const wg = winGestureFor(e.pointerId);
+  if (wg) {
+    const { w, g } = wg;
+    if (g.mode === 'drag') {
+      if (!g.moved && Math.hypot(e.clientX - g.downX, e.clientY - g.downY) > 6) g.moved = true;
+      if (g.moved) {
+        w.x += e.clientX - g.lx; w.y += e.clientY - g.ly; g.lx = e.clientX; g.ly = e.clientY;
+        clampWin(w);
+      }
+    } else if (g.mode === 'pinch') {
+      g.pos.set(e.pointerId, [e.clientX, e.clientY]);
+      winPinchMove(w, g);
+    } else if (g.mode === 'resize') {
+      winResizeMove(w, g, e.clientX, e.clientY);
+    }
+    return;
+  }
   if (pinch && pinch.ids.includes(e.pointerId)) { pinch.pos.set(e.pointerId, [e.clientX, e.clientY]); pinchMove(); return; }
   const l = live.get(e.pointerId); if (!l) return;
   for (const ev of events) {
@@ -439,19 +610,35 @@ function onMove(e) {
   }
   drawInk();
 }
-
 function onUp(e) {
-  if (win.press && win.press.id === e.pointerId) { clearTimeout(win.press.timer); win.press = null; }
-  if (win.drag && win.drag.id === e.pointerId) { clampWin(win.drag.w); win.drag = null; return; }
-  if (win.pinch && win.pinch.ids.includes(e.pointerId)) {
-    // Lifting one finger ends the pinch; the other continues as a drag.
-    const w = win.pinch.w; bakeScale(w);
-    const remain = win.pinch.ids.find((i) => i !== e.pointerId); win.pinch = null;
-    const lp = remain != null ? lastPointer.get(remain) : null;
-    if (lp) win.drag = { w, id: remain, lx: lp[0], ly: lp[1] };
+  cancelWinPress(e.pointerId);
+  const wg = winGestureFor(e.pointerId);
+  if (wg) {
+    const { w, g } = wg;
+    w.el.classList.remove('active');
+    if (g.mode === 'drag') {
+      // A tap on the title strip is a request to see the controls, not a move.
+      if (!g.moved && performance.now() - g.t0 < 350) showChrome();
+      clampWin(w);
+      winGestures.delete(w);
+    } else if (g.mode === 'resize') {
+      clampWin(w);
+      winGestures.delete(w);
+    } else {
+      // Lifting one finger ends the pinch; the other continues as a drag.
+      bakeScale(w);
+      const remain = g.ids.find((i) => i !== e.pointerId);
+      winGestures.delete(w);
+      const lp = remain != null ? lastPointer.get(remain) : null;
+      if (lp) beginWinDrag(w, remain, lp[0], lp[1]);
+    }
     return;
   }
-  if (pinch && pinch.ids.includes(e.pointerId)) { pinch = null; live.clear(); saveSoon(); return; }
+  if (pinch && pinch.ids.includes(e.pointerId)) {
+    // One finger left: drop the canvas pinch. Clear any stale gesture rather
+    // than leaving the remaining finger stuck.
+    pinch = null; live.clear(); saveSoon(); drawAll(); return;
+  }
   const l = live.get(e.pointerId); if (!l) return; live.delete(e.pointerId);
   if (marqueePointer === e.pointerId && marquee) {
     const m = marquee, area = { l: toBX(Math.min(m.x0, m.x1)), t: toBY(Math.min(m.y0, m.y1)), r: toBX(Math.max(m.x0, m.x1)), b: toBY(Math.max(m.y0, m.y1)) };
@@ -504,6 +691,8 @@ function beginPinch(ids, e) {
 const lastPointer = new Map();
 ink.addEventListener('pointermove', (e) => lastPointer.set(e.pointerId, [e.clientX, e.clientY]));
 ink.addEventListener('pointerdown', (e) => lastPointer.set(e.pointerId, [e.clientX, e.clientY]));
+ink.addEventListener('pointerup', (e) => lastPointer.delete(e.pointerId));
+ink.addEventListener('pointercancel', (e) => lastPointer.delete(e.pointerId));
 function pinchMove() {
   const pts = [...pinch.pos.values()], p = page();
   const mx = pts.reduce((a, q) => a + q[0], 0) / pts.length, my = pts.reduce((a, q) => a + q[1], 0) / pts.length;
@@ -578,6 +767,7 @@ $('tbClear').onclick = () => { const p = page(); if (!p.strokes.length && !p.sha
 $('tbAdd').onclick = showSheet;
 $('tbPages').onclick = togglePages;
 $('tbTile').onclick = tileAll;
+$('tbDemo').onclick = demoLayout;
 $('tbFit').onclick = fitToContent;
 $('tbLock').onclick = () => { lockCanvas = !lockCanvas; $('tbLock').classList.toggle('locked', lockCanvas); toast(lockCanvas ? 'Canvas locked: pan and zoom off' : 'Canvas unlocked'); };
 $('tbSave').onclick = savePng;
@@ -669,33 +859,77 @@ const windows = []; // {peerId, role, label, el, video, x, y, w, h, scale, rot, 
 const winLayer = $('windows');
 let chromeTimer = null;
 
+/**
+ * The title-strip buttons live under the ink canvas, which owns every pointer
+ * event, so hit-test their real screen rects. getBoundingClientRect includes
+ * the window's rotate/scale transform, so this works at any angle and size.
+ */
+function chromeButtonAt(x, y) {
+  const hit = windowAt(x, y);
+  if (!hit) return null;
+  const w = hit.w;
+  if (w.full || !w.chromeVisible) return null;
+  if (!w.overlay.classList.contains('gone')) return null; // connecting overlay covers it
+  for (const cls of ['mute', 'full', 'close']) {
+    const b = w.chrome.querySelector('.' + cls);
+    if (!b) continue;
+    const r = b.getBoundingClientRect();
+    if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) return b;
+  }
+  return null;
+}
+
+/** Friendly per-role names so a demo reads "Camera", "Computer 1" ... */
+function nextSourceName(role) {
+  const prefix = role === 'screen' ? 'Computer' : 'Camera';
+  const used = new Set(windows.map((w) => w.name));
+  let n = 1;
+  while (used.has(n === 1 && prefix === 'Camera' ? 'Camera' : `${prefix} ${n}`)) n++;
+  return n === 1 && prefix === 'Camera' ? 'Camera' : `${prefix} ${n}`;
+}
+
 function addWindow(peerId, role, label) {
   const el = document.createElement('div'); el.className = 'win';
-  const video = document.createElement('video'); video.autoplay = true; video.playsInline = true; video.muted = role !== 'screen';
+  const video = document.createElement('video'); video.autoplay = true; video.playsInline = true;
+  const name = (label || '').trim() || nextSourceName(role);
   const chrome = document.createElement('div'); chrome.className = 'chrome';
-  chrome.innerHTML = `<span>${role === 'screen' ? '\uD83D\uDDA5' : '\uD83D\uDCF7'}</span><span class="title"></span><span class="info"></span>
+  chrome.innerHTML = `<span class="grip" title="Drag to move">\u2807</span><span>${role === 'screen' ? '\uD83D\uDDA5' : '\uD83D\uDCF7'}</span><span class="title"></span><span class="info"></span>
     <button class="mute" title="Mute">${role === 'screen' ? '\uD83D\uDD0A' : '\uD83D\uDD07'}</button><button class="full" title="Fullscreen">\u26F6</button><button class="close" title="Remove source">\u2715</button>`;
-  chrome.querySelector('.title').textContent = label || (role === 'screen' ? 'Screen share' : 'Camera');
+  chrome.querySelector('.title').textContent = name;
   const overlay = document.createElement('div'); overlay.className = 'overlay'; overlay.innerHTML = '<div class="spinner"></div><div class="msg">Connecting\u2026</div>';
-  el.append(video, chrome, overlay); winLayer.appendChild(el);
+  // Corner grips are visual affordances; the ink layer above does the actual
+  // hit-testing (resizeEdgeAt), so they never need pointer events.
+  const handles = ['tl', 'tr', 'bl', 'br'].map((e) => {
+    const h = document.createElement('div'); h.className = `rz ${e}`; return h;
+  });
+  el.append(video, ...handles, chrome, overlay); winLayer.appendChild(el);
   const n = windows.length, w0 = Math.max(320, W * 0.34);
-  const w = { peerId, role, label, el, video, chrome, overlay, x: W * 0.08 + (n % 5) * 36, y: H * 0.12 + (n % 5) * 36, w: w0, h: w0 * 9 / 16, scale: 1, rot: 0, aspect: 16 / 9, full: false, saved: null, chromeH: 48, chromeVisible: true, muted: role !== 'screen' };
+  const w = { peerId, role, label, name, el, video, chrome, overlay, x: W * 0.08 + (n % 5) * 36, y: H * 0.12 + (n % 5) * 36, w: w0, h: w0 * 9 / 16, scale: 1, rot: 0, aspect: 16 / 9, full: false, saved: null, chromeH: 48, chromeVisible: true, muted: role !== 'screen' };
+  // Only one source plays audio at a time. The first screen share starts
+  // audible; later ones (and all cameras) start muted.
+  if (!w.muted && windows.some((o) => !o.muted)) w.muted = true;
+  video.muted = w.muted;
   chrome.querySelector('.mute').classList.toggle('muted', w.muted);
   chrome.querySelector('.close').onclick = () => { send({ type: 'kick', peerId }); removeWindow(peerId); };
   chrome.querySelector('.full').onclick = () => toggleFull(w);
-  chrome.querySelector('.mute').onclick = (e) => { w.muted = !w.muted; if (!w.muted) for (const o of windows) if (o !== w && !o.muted) { o.muted = true; o.video.muted = true; o.chrome.querySelector('.mute').classList.add('muted'); } video.muted = w.muted; e.target.classList.toggle('muted', w.muted); };
+  chrome.querySelector('.mute').onclick = (e) => { setMuted(w, !w.muted); e.stopPropagation(); };
   video.addEventListener('loadedmetadata', () => { if (video.videoWidth && video.videoHeight) { w.aspect = video.videoWidth / video.videoHeight; if (!w.full) { w.h = w.w / w.aspect; placeWin(w); } } });
   video.addEventListener('playing', () => overlay.classList.add('gone'));
-  windows.push(w); placeWin(w); showChrome(); return w;
+  windows.push(w); placeWin(w); showChrome(); updateDemoButton(); return w;
 }
-function removeWindow(peerId) { const i = windows.findIndex((w) => w.peerId === peerId); if (i < 0) return; const [w] = windows.splice(i, 1); w.el.remove(); try { w.video.srcObject = null; } catch (_) {} }
+function setMuted(w, muted) {
+  w.muted = muted;
+  if (!muted) for (const o of windows) if (o !== w && !o.muted) { o.muted = true; o.video.muted = true; o.chrome.querySelector('.mute').classList.add('muted'); }
+  w.video.muted = muted;
+  w.chrome.querySelector('.mute').classList.toggle('muted', muted);
+}function removeWindow(peerId) { const i = windows.findIndex((w) => w.peerId === peerId); if (i < 0) return; const [w] = windows.splice(i, 1); winGestures.delete(w); cancelWinPressesFor(w); w.el.remove(); try { w.video.srcObject = null; } catch (_) {} updateDemoButton(); }
 function findWin(peerId) { return windows.find((w) => w.peerId === peerId); }
 function placeWin(w) { w.el.style.width = w.w + 'px'; w.el.style.height = w.h + 'px'; w.el.style.transform = `translate(${w.x}px, ${w.y}px) rotate(${w.rot}deg) scale(${w.scale})`; w.chromeH = w.chrome.offsetHeight || 48; }
 function layoutWins() { /* windows are screen-anchored, not board-anchored, so nothing to do on pan */ }
 function clampWin(w) { const vw = w.w * w.scale, vh = w.h * w.scale, min = 80; w.x = Math.max(-vw + min, Math.min(W - min, w.x)); w.y = Math.max(0, Math.min(H - min, w.y)); placeWin(w); }
 function bringToFront(w) { winLayer.appendChild(w.el); }
-function showChrome() { for (const w of windows) { w.chrome.classList.remove('hide'); w.chromeVisible = true; } clearTimeout(chromeTimer); chromeTimer = setTimeout(() => { for (const w of windows) { w.chrome.classList.add('hide'); w.chromeVisible = false; } }, 3500); }
-winLayer.addEventListener('pointerdown', showChrome, true);
+function showChrome() { for (const w of windows) { w.chrome.classList.remove('hide'); w.el.classList.add('chrome-on'); w.chromeVisible = true; } clearTimeout(chromeTimer); chromeTimer = setTimeout(() => { for (const w of windows) { w.chrome.classList.add('hide'); w.el.classList.remove('chrome-on'); w.chromeVisible = false; } }, 3500); }
+
 
 /** Window under a screen point (topmost first) + point in window-local coords. */
 function windowAt(x, y) {
@@ -709,28 +943,80 @@ function windowAt(x, y) {
   }
   return null;
 }
-function beginWinPinch(w, idA, idB) {
-  if (w.full) return;
-  win.drag = null; const pos = new Map();
-  for (const id of [idA, idB]) pos.set(id, lastPointer.get(id) || [0, 0]);
-  const [a, b] = [...pos.values()];
-  win.pinch = { w, ids: [idA, idB], pos, startDist: Math.max(1, Math.hypot(b[0] - a[0], b[1] - a[1])), startAngle: Math.atan2(b[1] - a[1], b[0] - a[0]) * 180 / Math.PI, startScale: w.scale, startRot: w.rot, startCX: w.x + w.w / 2, startCY: w.y + w.h / 2, startMidX: (a[0] + b[0]) / 2, startMidY: (a[1] + b[1]) / 2 };
-}
-function winPinchMove() {
-  const p = win.pinch, w = p.w, [a, b] = [...p.pos.values()];
-  const dist = Math.max(1, Math.hypot(b[0] - a[0], b[1] - a[1])), ang = Math.atan2(b[1] - a[1], b[0] - a[0]) * 180 / Math.PI;
-  w.scale = Math.max(160 / w.w, Math.min(W * 1.2 / w.w, p.startScale * dist / p.startDist));
-  let rot = p.startRot + (ang - p.startAngle); const near = Math.round(rot / 90) * 90; if (Math.abs(rot - near) < 6) rot = near; w.rot = rot;
+function winPinchMove(w, g) {
+  const [a, b] = [...g.pos.values()];
+  const dist = Math.max(1, Math.hypot(b[0] - a[0], b[1] - a[1]));
+  const ang = Math.atan2(b[1] - a[1], b[0] - a[0]) * 180 / Math.PI;
+  w.scale = Math.max(MIN_WIN_W / w.w, Math.min(W * 1.2 / w.w, g.startScale * dist / g.startDist));
+  let rot = g.startRot + (ang - g.startAngle);
+  const near = Math.round(rot / 90) * 90;
+  if (Math.abs(rot - near) < 6) rot = near;
+  w.rot = rot;
   const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2;
-  w.x = p.startCX + (mx - p.startMidX) - w.w / 2; w.y = p.startCY + (my - p.startMidY) - w.h / 2;
+  w.x = g.startCX + (mx - g.startMidX) - w.w / 2;
+  w.y = g.startCY + (my - g.startMidY) - w.h / 2;
   placeWin(w);
 }
-function bakeScale(w) { if (Math.abs(w.scale - 1) < 0.001) return; const cx = w.x + w.w / 2, cy = w.y + w.h / 2; w.w = Math.max(160, w.w * w.scale); w.h = w.w / w.aspect; w.scale = 1; w.x = cx - w.w / 2; w.y = cy - w.h / 2; clampWin(w); }
+function bakeScale(w) { if (Math.abs(w.scale - 1) < 0.001) return; const cx = w.x + w.w / 2, cy = w.y + w.h / 2; w.w = Math.max(MIN_WIN_W, w.w * w.scale); w.h = w.w / w.aspect; w.scale = 1; w.x = cx - w.w / 2; w.y = cy - w.h / 2; clampWin(w); }
 function toggleFull(w) {
   if (w.full) { Object.assign(w, w.saved); w.full = false; w.saved = null; }
   else { for (const o of windows) if (o.full) toggleFull(o); w.saved = { x: w.x, y: w.y, w: w.w, h: w.h, rot: w.rot, scale: w.scale }; w.full = true; w.x = 0; w.y = 0; w.w = W; w.h = H; w.rot = 0; w.scale = 1; bringToFront(w); }
   w.el.style.transition = 'transform 200ms, width 200ms, height 200ms'; placeWin(w); setTimeout(() => { w.el.style.transition = ''; }, 220);
 }
+/**
+ * One-click layout for the classic demo: a camera and two computers on the
+ * workspace at once. The camera gets the large left-hand area (it is what the
+ * presenter points at the room), the two computers stack on the right. With
+ * fewer sources the layout degrades to side-by-side / centred; with more it
+ * falls back to the regular tile grid.
+ */
+function demoLayout() {
+  const ws = windows.filter((w) => !w.full);
+  if (!ws.length) { toast('No sources connected yet'); return; }
+  if (ws.length > 4) { tileAll(); return; }
+  const pad = 18, top = 80, gap = 14;
+  const area = { x: pad, y: top, w: W - pad * 2, h: H - top - pad };
+  let regions;
+  if (ws.length === 1) regions = [area];
+  else if (ws.length === 2) {
+    const cw = (area.w - gap) / 2;
+    regions = [{ x: area.x, y: area.y, w: cw, h: area.h }, { x: area.x + cw + gap, y: area.y, w: cw, h: area.h }];
+  } else if (ws.length === 3) {
+    const lw = (area.w - gap) * 0.56, rw = area.w - gap - lw, rh = (area.h - gap) / 2;
+    regions = [
+      { x: area.x, y: area.y, w: lw, h: area.h },
+      { x: area.x + lw + gap, y: area.y, w: rw, h: rh },
+      { x: area.x + lw + gap, y: area.y + rh + gap, w: rw, h: rh },
+    ];
+  } else {
+    const cw = (area.w - gap) / 2, ch = (area.h - gap) / 2;
+    regions = [
+      { x: area.x, y: area.y, w: cw, h: ch }, { x: area.x + cw + gap, y: area.y, w: cw, h: ch },
+      { x: area.x, y: area.y + ch + gap, w: cw, h: ch }, { x: area.x + cw + gap, y: area.y + ch + gap, w: cw, h: ch },
+    ];
+  }
+  // Cameras first: the presenter's face/document camera is the anchor.
+  const ordered = ws.slice().sort((a, b) => (a.role === b.role ? 0 : a.role === 'camera' ? -1 : 1));
+  ordered.forEach((w, i) => {
+    const r = regions[i];
+    let tw = r.w, th = tw / w.aspect;
+    if (th > r.h) { th = r.h; tw = th * w.aspect; }
+    w.w = tw; w.h = th; w.scale = 1; w.rot = 0;
+    w.x = r.x + (r.w - tw) / 2; w.y = r.y + (r.h - th) / 2;
+    w.el.style.transition = 'transform 260ms, width 260ms, height 260ms';
+    placeWin(w);
+    setTimeout(() => { w.el.style.transition = ''; }, 280);
+  });
+  showChrome();
+}
+function updateDemoButton() {
+  const b = $('tbDemo'); if (!b) return;
+  b.disabled = windows.length === 0;
+  b.title = windows.length
+    ? `Demo layout (${windows.length} source${windows.length === 1 ? '' : 's'})`
+    : 'Demo layout (no sources yet)';
+}
+
 function tileAll() {
   const ws = windows.filter((w) => !w.full); if (!ws.length) return;
   const n = ws.length, cols = Math.ceil(Math.sqrt(n)), rows = Math.ceil(n / cols), pad = 16, top = 72;
@@ -773,7 +1059,7 @@ async function onSignal(m) {
       if (sessions.has(peerId)) closeSession(peerId);
       removeWindow(peerId);
       const w = addWindow(peerId, role, label || '');
-      w.overlay.querySelector('.msg').textContent = `${label || (role === 'screen' ? 'Screen' : 'Camera')} connecting\u2026`;
+      w.overlay.querySelector('.msg').textContent = `${w.name} connecting\u2026`;
       sessions.set(peerId, { pc: null, pendingIce: [] });
       $('sheet').querySelector('.card').classList.add('flash'); setTimeout(() => $('sheet').querySelector('.card').classList.remove('flash'), 700);
       updateCount();
@@ -879,9 +1165,21 @@ $('sheet').addEventListener('click', (e) => { if (e.target === $('sheet')) hideS
 // Boot
 // ---------------------------------------------------------------------------
 
-resize(); setTool('pen'); updateBadge(); onHistory();
+resize(); setTool('pen'); updateBadge(); onHistory(); updateDemoButton();
 connectSignaling();
 showSheet();
 checkOwnCandidates();
 $('unlockBtn').onclick = unlockConnectivity;
+// Debug hook, enabled with ?debug: exposes the gesture state so touch
+// behaviour can be exercised from an automated browser (CDP touch events).
+if (new URLSearchParams(location.search).has('debug')) {
+  ink.setPointerCapture = () => {}; ink.releasePointerCapture = () => {};
+  window.__pc = {
+    get winGestures() { return winGestures; }, get winPress() { return winPress; },
+    get live() { return live; }, get windows() { return windows; },
+    get pinch() { return pinch; }, get lastPointer() { return lastPointer; },
+    windowAt, showChrome, tileAll, demoLayout, setTool, ink,
+  };
+}
+
 window.addEventListener('beforeunload', () => { send({ type: 'bye' }); });
